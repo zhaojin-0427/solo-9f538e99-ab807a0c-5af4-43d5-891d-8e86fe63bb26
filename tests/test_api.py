@@ -322,3 +322,218 @@ def test_long_poll_returns_when_new_chunk(client, session):
     assert r.status_code == 200
     assert len(r.json()) >= 1
     assert elapsed < 5
+
+
+# ---------------- 轮次结束原子入账（回归） ----------------
+
+
+def test_end_turn_crash_before_commit_leaves_everything_pending(client, session):
+    """末块与轮次关闭必须同一事务入账：COMMIT 前中断则整体回滚。
+
+    回滚后：轮次仍 open、原稿仍候播、末块序号未被占用，观众按原进度看不到
+    任何"半套 final"；重启后重试 end_turn 仍用同一个序号发出末块。
+    """
+    from app import db
+
+    sid = session["id"]
+    r = _add(client, sid, "我姓张")
+    turn_id = r.json()["turn"]["id"]
+    before = _chunks(client, sid).json()
+    assert before[-1]["final"] is False
+    next_seq = max(c["seq"] for c in before) + 1
+
+    class CommitCrash(Exception):
+        pass
+
+    def crash_hook():
+        raise CommitCrash("模拟入账前进程中断")
+
+    db.commit_failure_hook = crash_hook
+    try:
+        with pytest.raises(Exception):
+            client.post(f"/turns/{turn_id}/end")
+    finally:
+        db.commit_failure_hook = None
+
+    # 轮次仍开放
+    state = client.get(f"/sessions/{sid}").json()
+    assert state["open_turn"] is not None
+    assert state["open_turn"]["id"] == turn_id
+    assert state["open_turn"]["status"] == "open"
+
+    # 末块未入账：观众看到的块数/序号不变，且没有 final 块
+    chunks = _chunks(client, sid).json()
+    assert len(chunks) == len(before)
+    assert all(c["final"] is False for c in chunks)
+    assert state["last_seq"] == max(c["seq"] for c in before)
+
+    # 原稿仍在候播
+    entries = client.get(f"/turns/{turn_id}/entries").json()
+    assert any(e["text"] == "我姓张" for e in entries)
+
+    # 重启进程（重新走 lifespan 建表流程，数据在 SQLite 卷里）后重试结束
+    with TestClient(app) as fresh:
+        r = fresh.post(f"/turns/{turn_id}/end")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["turn"]["status"] == "closed"
+        final_chunk = data["published"]["new_chunks"][-1]
+        # 序号没有被失败的那次占用：重试仍拿到原来的下一个序号
+        assert final_chunk["seq"] == next_seq
+        assert final_chunk["final"] is True
+        assert final_chunk["text"] == "张"
+
+    # 观众按中断前记下的序号续取，正好接上重试发出的末块，不跳过
+    resume = _chunks(client, sid, after=next_seq - 1).json()
+    assert [c["seq"] for c in resume] == [next_seq]
+    assert resume[0]["final"] is True
+    assert _chunks(client, sid, after=next_seq).json() == []
+
+
+def test_uncommitted_write_is_invisible_to_other_connection(client, session):
+    """跨连接隔离：一个写事务未提交时，其他连接（观众/其他场）看不到它。"""
+    from app import db as db_mod
+    from app.config import settings
+
+    sid = session["id"]
+    # "张"是姓名前缀会被扣留，结束本轮时才会产生末块
+    r = _add(client, sid, "我姓张")
+    turn_id = r.json()["turn"]["id"]
+    assert r.json()["published"]["pending_text"] == "张"
+    last_seq = client.get(f"/sessions/{sid}").json()["last_seq"]
+
+    async def hold_uncommitted():
+        # 手动开一个写事务，写入末块但始终不提交
+        conn = await db_mod.connect()
+        await conn.execute("BEGIN IMMEDIATE")
+        await conn.execute(
+            "INSERT INTO chunks(seq, session_id, turn_id, text, covered_pos, final) "
+            "VALUES (?, ?, ?, ?, ?, 1)",
+            (last_seq + 1, sid, turn_id, "不该被看到", 99,),
+        )
+        return conn
+
+    async def close_later(conn):
+        await conn.execute("ROLLBACK")
+        await conn.close()
+
+    conn = asyncio_run(hold_uncommitted())
+    try:
+        # 观众读连接在独立事务里，绝不能读到未提交的末块
+        async def reader_view():
+            async with db_mod.read_tx() as rc:
+                cur = await rc.execute(
+                    "SELECT MAX(seq) AS s FROM chunks WHERE session_id = ?",
+                    (sid,),
+                )
+                return (await cur.fetchone())["s"]
+
+        assert asyncio_run(reader_view()) == last_seq
+        assert client.get(f"/sessions/{sid}").json()["last_seq"] == last_seq
+    finally:
+        asyncio_run(close_later(conn))
+
+    # 回滚后序号仍可复用
+    r = client.post(f"/turns/{turn_id}/end")
+    assert r.status_code == 200
+    assert r.json()["published"]["new_chunks"][-1]["seq"] == last_seq + 1
+    assert settings.db_path  # 配置仍指向同一 SQLite 文件（卷）
+
+
+def test_other_session_commit_cannot_flush_pending_final(client):
+    """其他场次的录入提交不能让本轮未结束事务的末块提前入账。"""
+    s1 = client.post("/sessions", json={
+        "title": "甲场", "names": ["张伟"]}).json()
+    s2 = client.post("/sessions", json={
+        "title": "乙场", "names": ["李娜"]}).json()
+    sid1, sid2 = s1["id"], s2["id"]
+
+    # 甲场留一个候播尾块（"张"扣留），先不结束
+    r = _add(client, sid1, "我姓张")
+    turn1 = r.json()["turn"]["id"]
+    assert r.json()["published"]["pending_text"] == "张"
+    last1 = client.get(f"/sessions/{sid1}").json()["last_seq"]
+
+    import concurrent.futures
+
+    def work(args):
+        sid, i = args
+        return _add(client, sid, f"乙场第{i}句").status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(work, [(sid2, i) for i in range(8)]))
+    assert all(code == 200 for code in results)
+
+    # 乙场怎么提交都不影响甲场：甲场仍开放、无 final 块、序号未被推进
+    state1 = client.get(f"/sessions/{sid1}").json()
+    assert state1["open_turn"]["id"] == turn1
+    assert state1["open_turn"]["status"] == "open"
+    assert state1["last_seq"] == last1
+    chunks1 = _chunks(client, sid1).json()
+    assert all(c["final"] is False for c in chunks1)
+
+    # 甲场自己结束：末块与 closed 同时生效，且序号只在甲场内连续
+    r = client.post(f"/turns/{turn1}/end")
+    data = r.json()
+    assert data["turn"]["status"] == "closed"
+    assert data["published"]["new_chunks"][-1]["final"] is True
+    assert data["published"]["new_chunks"][-1]["seq"] == last1 + 1
+
+    # 两场各自从 seq=1 独立连续编号，互不串号
+    seqs2 = [c["seq"] for c in _chunks(client, sid2).json()]
+    assert seqs2 == list(range(1, len(seqs2) + 1))
+
+
+def test_session_state_turn_status_and_last_seq_share_snapshot(client, session):
+    """场次响应里的轮次状态和最新序号必须取自同一份已入账状态。"""
+    sid = session["id"]
+    r = _add(client, sid, "第一句")
+    turn_id = r.json()["turn"]["id"]
+    state = client.get(f"/sessions/{sid}").json()
+    assert state["open_turn"]["id"] == turn_id
+    assert state["open_turn"]["status"] == "open"
+    assert state["last_seq"] == 1
+
+    client.post(f"/turns/{turn_id}/end")
+    state = client.get(f"/sessions/{sid}").json()
+    # 已无开放轮，且最后序号与实际末块一致（同快照，不会出现 closed 却旧序号）
+    assert state["open_turn"] is None
+    chunks = _chunks(client, sid).json()
+    assert state["last_seq"] == chunks[-1]["seq"]
+    assert chunks[-1]["final"] is True
+
+
+def test_long_poll_returns_final_chunk_when_turn_ends_while_waiting(client, session):
+    """观众长轮询等字幕时，速记员仍可结束发言，末块入账后立即唤醒续取。"""
+    sid = session["id"]
+    r = _add(client, sid, "结束语我姓张")
+    turn_id = r.json()["turn"]["id"]
+    seen = max(c["seq"] for c in _chunks(client, sid).json())
+
+    def end_while_waiting():
+        time.sleep(0.5)
+        rr = client.post(f"/turns/{turn_id}/end")
+        assert rr.status_code == 200
+
+    t = threading.Thread(target=end_while_waiting)
+    t.start()
+    t0 = time.time()
+    r = _chunks(client, sid, after=seen, wait=True)
+    elapsed = time.time() - t0
+    t.join()
+
+    assert r.status_code == 200
+    got = r.json()
+    assert len(got) >= 1
+    assert got[-1]["final"] is True
+    assert got[-1]["text"] == "张"
+    assert elapsed < 5
+    # 轮询结束后轮次确实已关闭
+    assert client.get(f"/sessions/{sid}").json()["open_turn"] is None
+
+
+def asyncio_run(coro):
+    """测试辅助：在独立事件循环里跑一个协程（测试线程本没有运行中的 loop）。"""
+    import asyncio as _asyncio
+
+    return _asyncio.new_event_loop().run_until_complete(coro)
